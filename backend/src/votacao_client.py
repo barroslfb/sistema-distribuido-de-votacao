@@ -43,7 +43,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
 
     try:
-        eleitor_id = input("Identificador do eleitor: ")
+        eleitor_id = input("CPF do eleitor: ")
         opcao = input("Opção de voto: ")
     except (EOFError, KeyboardInterrupt):
         print("\nEntrada interrompida. Voto não enviado.", file=sys.stderr)

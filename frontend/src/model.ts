@@ -1,61 +1,40 @@
 export type Code = 'A' | 'B' | 'C';
 export type Route = '/admin' | '/investigation' | '/voting';
 export interface Session {
+  id: string;
   title: string;
   options: { code: Code; label: string; votes: number }[];
   duration: number;
   endsAt: number;
   updatedAt: number;
-  voters: string[];
-}
-export function readStoredJson<T>(storage: Pick<Storage, 'getItem'>, key: string): T | null {
-  try {
-    const value = storage.getItem(key);
-    return value === null ? null : JSON.parse(value) as T;
-  } catch {
-    return null;
-  }
-}
-export function writeStoredJson(storage: Pick<Storage, 'setItem'>, key: string, value: unknown): boolean {
-  try {
-    storage.setItem(key, JSON.stringify(value));
-    return true;
-  } catch {
-    return false;
-  }
-}
-export function isExpired(expiresAt: number, now = Date.now()): boolean {
-  return !Number.isFinite(expiresAt) || expiresAt <= now;
-}
-export function isSession(value: unknown): value is Session {
-  if (!value || typeof value !== 'object') return false;
-  const session = value as Partial<Session>;
-  return typeof session.title === 'string'
-    && Array.isArray(session.options)
-    && session.options.length === codes.length
-    && session.options.every(option => !!option && (option.code === 'A' || option.code === 'B' || option.code === 'C')
-      && typeof option.label === 'string' && Number.isFinite(option.votes))
-    && new Set(session.options.map(option => option.code)).size === codes.length
-    && Number.isFinite(session.duration)
-    && Number.isFinite(session.endsAt)
-    && Number.isFinite(session.updatedAt)
-    && Array.isArray(session.voters)
-    && session.voters.every(voter => typeof voter === 'string');
+  serverNow: number;
+  receivedAt: number;
+  status: 'em_andamento' | 'encerrada';
 }
 export const codes: Code[] = ['A', 'B', 'C'];
-export function sampleSession(now = Date.now()): Session {
-  return {
-    title: 'Escolha do tema do seminário de Sistemas Distribuídos',
-    options: [
-      { code: 'A', label: 'Consenso e tolerância a falhas com Raft', votes: 7 },
-      { code: 'B', label: 'Mensageria assíncrona com RabbitMQ', votes: 11 },
-      { code: 'C', label: 'Observabilidade e rastreamento distribuído', votes: 5 },
-    ],
-    duration: 15, endsAt: now + 15 * 60_000, updatedAt: now,
-    voters: ['exemplo_aluno_1', 'exemplo_aluno_2'],
-  };
+export const normalize = (value: string) => value.trim().replace(/\s+/gu, ' ').toLocaleLowerCase('pt-BR');
+export function cpfDigits(value: string): string | null {
+  if (!/^[0-9.\-\s]*$/.test(value)) return null;
+  return value.replace(/[.\-\s]/g, '');
 }
-export const normalize = (value: string) => value.trim().toLocaleLowerCase('pt-BR');
+export function formatCpf(value: string): string {
+  const digits = cpfDigits(value);
+  if (digits === null || digits.length > 11) return value;
+  return digits.replace(/^([0-9]{3})([0-9])/, '$1.$2')
+    .replace(/^([0-9]{3})\.([0-9]{3})([0-9])/, '$1.$2.$3')
+    .replace(/^([0-9]{3})\.([0-9]{3})\.([0-9]{3})([0-9])/, '$1.$2.$3-$4');
+}
+export function validCpf(value: string): boolean {
+  const digits = cpfDigits(value);
+  if (!digits || digits.length !== 11 || /^([0-9])\1{10}$/.test(digits)) return false;
+  for (let position = 9; position <= 10; position++) {
+    let sum = 0;
+    for (let i = 0; i < position; i++) sum += Number(digits[i]) * (position + 1 - i);
+    const remainder = (sum * 10) % 11;
+    if (Number(digits[position]) !== (remainder === 10 ? 0 : remainder)) return false;
+  }
+  return true;
+}
 export function countdown(ms: number) {
   const seconds = Math.max(0, Math.ceil(ms / 1000));
   const pad = (n: number) => String(n).padStart(2, '0');
@@ -67,5 +46,6 @@ export function routeFor(path: string): Route {
   const clean = path.replace(/\/+$/, '') || '/';
   if (clean === '/admin' || clean === '/administrador') return '/admin';
   if (clean === '/voting' || clean === '/votacao') return '/voting';
-  return '/investigation';
+  if (clean === '/investigation' || clean === '/apuracao') return '/investigation';
+  return '/voting';
 }

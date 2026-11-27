@@ -1,10 +1,10 @@
 import { useRef, useState, type FormEvent } from 'react';
 import { Check } from 'lucide-react';
 import { submitVote, type VoteResult } from '../api';
-import { codes, type Code } from '../model';
-import { Alert, PageIntro } from '../components/Shared';
+import { cpfDigits, formatCpf, validCpf, type Code, type Session } from '../model';
+import { Alert, Empty, PageIntro, SessionHeading } from '../components/Shared';
 
-export function Vote() {
+export function Vote({ session, remaining, closed, onAccepted, refresh, unavailable }: { session: Session | null; remaining: number; closed: boolean; onAccepted: (result: Extract<VoteResult, { kind: 'success' }>) => void; refresh: () => Promise<void>; unavailable: boolean }) {
   const [id, setId] = useState('');
   const [selected, setSelected] = useState<Code | ''>('');
   const [errors, setErrors] = useState<{ id?: string; option?: string }>({});
@@ -14,9 +14,9 @@ export function Vote() {
 
   async function submit(e: FormEvent) {
     e.preventDefault();
-    if (inFlight.current) return;
+    if (inFlight.current || !session || closed || unavailable) return;
     const next = {
-      id: id.trim() ? undefined : 'Informe a identificação do eleitor.',
+      id: validCpf(id) ? undefined : 'Informe um CPF válido com 11 dígitos.',
       option: selected ? undefined : 'Selecione uma opção de voto.',
     };
     setErrors(next);
@@ -25,7 +25,10 @@ export function Vote() {
     setSubmitting(true);
     setOutcome(null);
     try {
-      setOutcome(await submitVote(id.trim(), selected));
+      const result = await submitVote(session.id, cpfDigits(id)!, selected);
+      if (result.kind === 'success') onAccepted(result);
+      else setOutcome(result);
+      void refresh();
     } catch {
       setOutcome({ kind: 'unknown', message: 'Não foi possível confirmar se o voto foi registrado.' });
     } finally {
@@ -35,11 +38,11 @@ export function Vote() {
   }
 
   return <>
-    <PageIntro title="Sistema de Votação">Informe sua identificação de eleitor, selecione uma opção e confirme o envio do seu voto.</PageIntro>
-    <div className="card">
+    <PageIntro title="Sistema de Votação">Informe seu CPF, selecione uma opção e confirme o envio do seu voto.</PageIntro>
+    {!session ? <Empty title="Ainda não há votação disponível">Aguarde o início de uma votação.</Empty> : <div className="card">
       <div className="card-body session-top">
-        <div className="session-heading"><div><p className="status">Sessão fixa do servidor</p><h2>Votação entrega1</h2></div></div>
-        <Alert kind="info" title="Sobre esta votação">O servidor aceita as opções A, B e C, mas não fornece suas descrições nem o estado atual da sessão. O prazo é verificado pelo servidor no envio. A administração e a apuração disponíveis neste site são apenas simulações locais e não representam esta votação.</Alert>
+        <SessionHeading session={session} closed={closed} remaining={remaining} />
+        {closed && <Alert kind="info" title="Votação encerrada">O prazo para envio de votos foi encerrado.</Alert>}
       </div>
       <form onSubmit={submit} noValidate>
         <div className="card-body form-stack">
@@ -48,11 +51,11 @@ export function Vote() {
             : outcome.kind === 'rejected'
               ? <Alert kind="error" title="Voto rejeitado">{outcome.message}</Alert>
               : <Alert kind="error" title="Resultado não confirmado">{outcome.message} Não houve reenvio automático. Verifique a situação antes de tentar novamente.</Alert>)}
-          <div><label htmlFor="voter">Identificação do eleitor</label><input id="voter" className="voter-input" value={id} onChange={e => { setId(e.target.value); setErrors(prev => ({ ...prev, id: undefined })); }} disabled={submitting} autoComplete="username" placeholder="Ex.: ana" aria-invalid={!!errors.id} aria-describedby="voter-help" /><p id="voter-help" className={errors.id ? 'error-text' : 'help'}>{errors.id || 'Informe seu login ou matrícula institucional. Cada eleitor pode votar apenas uma vez.'}</p></div>
-          <fieldset disabled={submitting}><legend>Selecione sua opção de voto</legend><div className="vote-options">{codes.map(code => <label key={code} className={`vote-option ${selected === code ? 'selected' : ''} ${submitting ? 'disabled' : ''}`}><span className="vote-option-content"><input type="radio" name="option" value={code} checked={selected === code} onChange={() => { setSelected(code); setErrors(prev => ({ ...prev, option: undefined })); }} /><span className="code">{code}</span><span>Opção {code}</span></span>{selected === code && <Check size={16} aria-hidden="true" />}</label>)}</div>{errors.option && <p className="error-text" role="alert">{errors.option}</p>}</fieldset>
+          <div><label htmlFor="voter">CPF do eleitor</label><input id="voter" className="voter-input" value={id} onChange={e => { setId(formatCpf(e.target.value)); setErrors(prev => ({ ...prev, id: undefined })); }} disabled={submitting || closed || unavailable} inputMode="numeric" autoComplete="off" placeholder="000.000.000-00" aria-invalid={!!errors.id} aria-describedby="voter-help" /><p id="voter-help" className={errors.id ? 'error-text' : 'help'} role={errors.id ? 'alert' : undefined}>{errors.id || 'Informe os 11 dígitos do CPF. Cada CPF pode votar apenas uma vez.'}</p></div>
+          <fieldset disabled={submitting || closed || unavailable}><legend>Selecione sua opção de voto</legend><div className="vote-options">{session.options.map(option => <label key={option.code} className={`vote-option ${selected === option.code ? 'selected' : ''} ${submitting || closed || unavailable ? 'disabled' : ''}`}><span className="vote-option-content"><input type="radio" name="option" value={option.code} checked={selected === option.code} onChange={() => { setSelected(option.code); setErrors(prev => ({ ...prev, option: undefined })); }} /><span className="code">{option.code}</span><span>{option.label}</span></span>{selected === option.code && <Check size={16} aria-hidden="true" />}</label>)}</div>{errors.option && <p className="error-text" role="alert">{errors.option}</p>}</fieldset>
         </div>
-        <div className="card-footer"><p>Confira sua escolha antes de confirmar. O voto não pode ser alterado após o envio.</p><button className="button" type="submit" disabled={submitting}>{submitting ? 'Registrando voto...' : 'Confirmar voto'}</button></div>
+        <div className="card-footer"><p>Confira sua escolha antes de confirmar. O voto não pode ser alterado após o envio.</p><button className="button" type="submit" disabled={submitting || closed || unavailable}>{submitting ? 'Registrando voto...' : closed ? 'Votação encerrada' : 'Confirmar voto'}</button></div>
       </form>
-    </div>
+    </div>}
   </>;
 }

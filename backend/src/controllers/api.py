@@ -1,4 +1,5 @@
 import logging
+import re
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
@@ -8,6 +9,7 @@ from typing import Literal
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exception_handlers import http_exception_handler, request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr, field_validator, model_validator
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
@@ -79,12 +81,17 @@ class SessaoRequest(BaseModel):
 
 class VotoRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    eleitor_id: StrictStr = Field(min_length=1, max_length=100)
+    eleitor_id: StrictStr = Field(min_length=11, max_length=14)
     opcao: StrictStr = Field(min_length=1, max_length=100)
 
-    @field_validator("eleitor_id", "opcao")
+    @field_validator("eleitor_id")
     @classmethod
-    def validar_texto(cls, valor):
+    def validar_cpf(cls, valor):
+        return normalizar_cpf(valor)
+
+    @field_validator("opcao")
+    @classmethod
+    def validar_opcao(cls, valor):
         if not valor.strip() or not valor.isprintable() or valor != valor.strip():
             raise ValueError("Use texto sem controles ou espaços nas extremidades.")
         return valor
@@ -99,6 +106,29 @@ class VotoResponse(BaseModel):
 
 def _iso_utc(value: datetime) -> str:
     return value.astimezone(timezone.utc).isoformat()
+
+
+def normalizar_cpf(value: str) -> str:
+    """Valida CPF formatado ou somente com 11 dígitos ASCII e retorna seus dígitos."""
+    if re.fullmatch(r"[0-9]{11}", value):
+        digits = value
+    elif re.fullmatch(r"[0-9]{3}\.[0-9]{3}\.[0-9]{3}-[0-9]{2}", value):
+        digits = value.replace(".", "").replace("-", "")
+    else:
+        raise ValueError("CPF inválido.")
+
+    if len(set(digits)) == 1:
+        raise ValueError("CPF inválido.")
+
+    numbers = [int(digit) for digit in digits]
+    first = sum(number * weight for number, weight in zip(numbers[:9], range(10, 1, -1)))
+    first_check = 0 if first % 11 < 2 else 11 - first % 11
+    second = sum(number * weight for number, weight in zip(numbers[:9], range(11, 2, -1)))
+    second += first_check * 2
+    second_check = 0 if second % 11 < 2 else 11 - second % 11
+    if numbers[9:] != [first_check, second_check]:
+        raise ValueError("CPF inválido.")
+    return digits
 
 
 def _snapshot(session, metadata, now=None):
@@ -159,7 +189,7 @@ def registrar_voto(sessao_id: str, voto: VotoRequest):
         session = app.state.sessoes.get(sessao_id)
         if session is None:
             registrar(logger, logging.WARNING, "voto", "rejeitado", sessao_id=sessao_id,
-                      eleitor_id=voto.eleitor_id, motivo="sessao_inexistente")
+                      motivo="sessao_inexistente")
             raise HTTPException(404, detail={"codigo": "sessao_inexistente",
                                              "mensagem": "Sessão não encontrada."})
         try:
@@ -167,14 +197,13 @@ def registrar_voto(sessao_id: str, voto: VotoRequest):
         except VotoRejeitado as error:
             status = {"opcao_invalida": 400, "fora_do_prazo": 403, "voto_duplicado": 409}
             registrar(logger, logging.WARNING, "voto", "rejeitado", sessao_id=sessao_id,
-                      eleitor_id=voto.eleitor_id, motivo=error.codigo)
+                      motivo=error.codigo)
             raise HTTPException(status[error.codigo],
                                 detail={"codigo": error.codigo, "mensagem": str(error)}) from error
 
         metadata = app.state.metadados[sessao_id]
         metadata["atualizado_em"] = datetime.now(timezone.utc)
-        registrar(logger, logging.INFO, "voto", "aceito", sessao_id=session.id,
-                  eleitor_id=voto.eleitor_id)
+        registrar(logger, logging.INFO, "voto", "aceito", sessao_id=session.id)
         response = {"mensagem": "Voto registrado com sucesso.",
                     "sessao_id": session.id, "placar": scoreboard}
         try:
@@ -187,27 +216,28 @@ def registrar_voto(sessao_id: str, voto: VotoRequest):
 
 
 @app.exception_handler(RequestValidationError)
-async def registrar_erro_validacao(request: Request, erro: RequestValidationError):
+async def registrar_erro_validacao(request: Request, error: RequestValidationError):
     if request.scope.get("endpoint") is registrar_voto:
-        erros = erro.errors()
-        eleitor_id = erro.body.get("eleitor_id") if isinstance(erro.body, dict) else None
-        if not isinstance(eleitor_id, str) or any(
-            tuple(item["loc"]) == ("body", "eleitor_id") for item in erros
-        ):
-            eleitor_id = None
+        errors = error.errors()
         registrar(logger, logging.WARNING, "voto", "rejeitado",
-                  sessao_id=request.path_params["sessao_id"], eleitor_id=eleitor_id,
+                  sessao_id=request.path_params["sessao_id"],
                   motivo="validacao_invalida",
-                  tipos_erro=sorted({item["type"] for item in erros}))
-
-    return await request_validation_exception_handler(request, erro)
+                  tipos_erro=sorted({item["type"] for item in errors}))
+        # Pydantic includes the submitted value in its default error details.
+        # Never return the CPF (valid or not) in a validation response.
+        return JSONResponse(status_code=422, content={
+            "detail": [
+                {key: value for key, value in item.items() if key not in {"input", "ctx"}}
+                for item in errors
+            ]
+        })
+    return await request_validation_exception_handler(request, error)
 
 
 @app.exception_handler(StarletteHTTPException)
-async def registrar_erro_leitura(request: Request, erro: StarletteHTTPException):
-    # O FastAPI usa 400 com detalhe textual para falhas ao ler o corpo da rota.
+async def registrar_erro_leitura(request: Request, error: StarletteHTTPException):
     if (request.scope.get("endpoint") is registrar_voto and
-            erro.status_code == 400 and isinstance(erro.detail, str)):
+            error.status_code == 400 and isinstance(error.detail, str)):
         registrar(logger, logging.WARNING, "voto", "rejeitado",
                   sessao_id=request.path_params["sessao_id"], motivo="corpo_invalido")
-    return await http_exception_handler(request, erro)
+    return await http_exception_handler(request, error)
