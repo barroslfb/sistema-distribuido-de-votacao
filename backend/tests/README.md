@@ -1,6 +1,6 @@
 # Testes
 
-A suíte contém exatamente 12 testes:
+A suíte contém 13 testes:
 
 1. Integração: votos simultâneos de eleitores diferentes.
 2. Integração: votos simultâneos repetidos pelo mesmo eleitor.
@@ -17,12 +17,12 @@ A suíte contém exatamente 12 testes:
 
 ## Dependências e execução
 
-Instale as dependências de `requirements.txt` e inicie o RabbitMQ:
+Na raiz do repositório, instale as dependências de `backend/requirements.txt` e inicie o RabbitMQ:
 
 ```sh
-pip install -r requirements.txt
+pip install -r backend/requirements.txt
 docker compose up -d rabbitmq
-python -m unittest discover -s tests -v
+(cd backend && python -m unittest discover -s tests -v)
 ```
 
 Os testes de integração usam a API em processo real e RabbitMQ acessível em
