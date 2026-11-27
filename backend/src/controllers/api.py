@@ -1,12 +1,14 @@
 import logging
+import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from threading import Lock
+from typing import Literal
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exception_handlers import http_exception_handler, request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
-from pydantic import BaseModel, ConfigDict, Field, StrictStr, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr, field_validator, model_validator
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from ..log_operacional import configurar_logs, registrar
@@ -14,20 +16,20 @@ from ..services.broker import PublicacaoFalhou, declare_voting_exchange, publish
 from ..voting import VotingSession, VotoRejeitado
 
 logger = logging.getLogger(__name__)
-
-# Serializa as publicações: cada evento lê o placar atual dentro da trava,
-# então os consumidores nunca recebem um placar mais antigo depois de um mais novo.
 _publicacao_lock = Lock()
+# Serializa criação/substituição, snapshots e toda a operação de voto.
+# O lock também cobre a publicação: assim uma substituição não termina antes
+# que o evento de um voto aceito na sessão anterior seja publicado.
+_session_lock = Lock()
+MAX_DURACAO_MINUTOS = 43_200  # 30 dias; limita também o cálculo do timedelta/fim.
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     configurar_logs()
     declare_voting_exchange()
-    inicio = datetime.now(timezone.utc)
-    sessao = VotingSession(["A", "B", "C"], inicio,
-                          inicio + timedelta(seconds=300), identificador="entrega1")
-    app.state.sessoes = {sessao.id: sessao}
+    app.state.sessoes = {}
+    app.state.metadados = {}
     yield
 
 
@@ -39,9 +41,44 @@ def health():
     return {"status": "ok"}
 
 
+class OpcaoRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    codigo: Literal["A", "B", "C"]
+    descricao: StrictStr = Field(min_length=1, max_length=500)
+
+    @field_validator("descricao")
+    @classmethod
+    def validar_descricao(cls, value):
+        if not value.strip() or not value.isprintable() or value != value.strip():
+            raise ValueError("A descrição deve ser texto válido sem espaços nas extremidades.")
+        return value
+
+
+class SessaoRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    titulo: StrictStr = Field(min_length=1, max_length=200)
+    opcoes: list[OpcaoRequest]
+    duracao_minutos: StrictInt = Field(gt=0, le=MAX_DURACAO_MINUTOS)
+
+    @field_validator("titulo")
+    @classmethod
+    def validar_titulo(cls, value):
+        if not value.strip() or not value.isprintable() or value != value.strip():
+            raise ValueError("O título deve ser texto válido sem espaços nas extremidades.")
+        return value
+
+    @model_validator(mode="after")
+    def validar_opcoes(self):
+        if len(self.opcoes) != 3 or {opcao.codigo for opcao in self.opcoes} != {"A", "B", "C"}:
+            raise ValueError("A sessão deve conter exatamente uma opção A, B e C.")
+        descricoes = [" ".join(opcao.descricao.split()).casefold() for opcao in self.opcoes]
+        if len(set(descricoes)) != len(descricoes):
+            raise ValueError("As descrições das opções devem ser únicas.")
+        return self
+
+
 class VotoRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-
     eleitor_id: StrictStr = Field(min_length=1, max_length=100)
     opcao: StrictStr = Field(min_length=1, max_length=100)
 
@@ -57,8 +94,58 @@ class VotoResponse(BaseModel):
     mensagem: str
     sessao_id: str
     placar: dict[str, int]
-    # Presente apenas quando o voto foi registrado mas a publicação falhou.
     aviso: str | None = None
+
+
+def _iso_utc(value: datetime) -> str:
+    return value.astimezone(timezone.utc).isoformat()
+
+
+def _snapshot(session, metadata, now=None):
+    now = now or datetime.now(timezone.utc)
+    score = session.obter_placar()
+    return {
+        "id": session.id,
+        "titulo": metadata["titulo"],
+        "opcoes": [
+            {"codigo": code, "descricao": metadata["descricoes"][code], "votos": score[code]}
+            for code in session.opcoes
+        ],
+        "inicio": _iso_utc(session.inicio),
+        "fim": _iso_utc(session.fim),
+        "estado": "em_andamento" if session.inicio <= now < session.fim else "encerrada",
+        "atualizado_em": _iso_utc(metadata["atualizado_em"]),
+        "hora_servidor": _iso_utc(now),
+    }
+
+
+@app.post("/sessoes", status_code=201)
+def criar_sessao(request: SessaoRequest):
+    inicio = datetime.now(timezone.utc)
+    fim = inicio + timedelta(minutes=request.duracao_minutos)
+    session_id = str(uuid.uuid4())
+    session = VotingSession([opcao.codigo for opcao in request.opcoes], inicio, fim, session_id)
+    metadata = {
+        "titulo": request.titulo,
+        "descricoes": {opcao.codigo: opcao.descricao for opcao in request.opcoes},
+        "atualizado_em": inicio,
+    }
+    with _session_lock:
+        app.state.sessoes.clear()
+        app.state.metadados.clear()
+        app.state.sessoes[session.id] = session
+        app.state.metadados[session.id] = metadata
+        return _snapshot(session, metadata, inicio)
+
+
+@app.get("/sessoes/atual")
+def obter_sessao_atual():
+    with _session_lock:
+        if not app.state.sessoes:
+            raise HTTPException(404, detail={"codigo": "sessao_inexistente",
+                                             "mensagem": "Sessão não encontrada."})
+        session_id, session = next(iter(app.state.sessoes.items()))
+        return _snapshot(session, app.state.metadados[session_id])
 
 
 @app.post("/sessoes/{sessao_id}/votos", status_code=201, response_model=VotoResponse,
@@ -68,33 +155,35 @@ class VotoResponse(BaseModel):
                      404: {"description": "Sessão inexistente"},
                      409: {"description": "Voto duplicado"}})
 def registrar_voto(sessao_id: str, voto: VotoRequest):
-    sessao = app.state.sessoes.get(sessao_id)
-    if sessao is None:
-        registrar(logger, logging.WARNING, "voto", "rejeitado", sessao_id=sessao_id,
-                  eleitor_id=voto.eleitor_id, motivo="sessao_inexistente")
-        raise HTTPException(404, detail={"codigo": "sessao_inexistente",
-                                         "mensagem": "Sessão não encontrada."})
-    try:
-        placar = sessao.registrar_voto(voto.eleitor_id, voto.opcao)
-    except VotoRejeitado as erro:
-        status = {"opcao_invalida": 400, "fora_do_prazo": 403, "voto_duplicado": 409}
-        registrar(logger, logging.WARNING, "voto", "rejeitado", sessao_id=sessao_id,
-                  eleitor_id=voto.eleitor_id, motivo=erro.codigo)
-        raise HTTPException(status[erro.codigo],
-                            detail={"codigo": erro.codigo, "mensagem": str(erro)}) from erro
-    
-    registrar(logger, logging.INFO, "voto", "aceito", sessao_id=sessao_id,
-              eleitor_id=voto.eleitor_id)
-    resposta = {"mensagem": "Voto registrado com sucesso.", "sessao_id": sessao.id,
-                "placar": placar}
-    # Votos rejeitados não publicam.
-    try:
-        with _publicacao_lock:
-            publish_scoreboard_update(sessao.id, sessao.obter_placar())
-    except PublicacaoFalhou:
-        resposta["aviso"] = ("Voto registrado, mas a atualização da apuração "
-                             "não pôde ser publicada.")
-    return resposta
+    with _session_lock:
+        session = app.state.sessoes.get(sessao_id)
+        if session is None:
+            registrar(logger, logging.WARNING, "voto", "rejeitado", sessao_id=sessao_id,
+                      eleitor_id=voto.eleitor_id, motivo="sessao_inexistente")
+            raise HTTPException(404, detail={"codigo": "sessao_inexistente",
+                                             "mensagem": "Sessão não encontrada."})
+        try:
+            scoreboard = session.registrar_voto(voto.eleitor_id, voto.opcao)
+        except VotoRejeitado as error:
+            status = {"opcao_invalida": 400, "fora_do_prazo": 403, "voto_duplicado": 409}
+            registrar(logger, logging.WARNING, "voto", "rejeitado", sessao_id=sessao_id,
+                      eleitor_id=voto.eleitor_id, motivo=error.codigo)
+            raise HTTPException(status[error.codigo],
+                                detail={"codigo": error.codigo, "mensagem": str(error)}) from error
+
+        metadata = app.state.metadados[sessao_id]
+        metadata["atualizado_em"] = datetime.now(timezone.utc)
+        registrar(logger, logging.INFO, "voto", "aceito", sessao_id=session.id,
+                  eleitor_id=voto.eleitor_id)
+        response = {"mensagem": "Voto registrado com sucesso.",
+                    "sessao_id": session.id, "placar": scoreboard}
+        try:
+            with _publicacao_lock:
+                publish_scoreboard_update(session.id, session.obter_placar())
+        except PublicacaoFalhou:
+            response["aviso"] = ("Voto registrado, mas a atualização da apuração "
+                                 "não pôde ser publicada.")
+        return response
 
 
 @app.exception_handler(RequestValidationError)

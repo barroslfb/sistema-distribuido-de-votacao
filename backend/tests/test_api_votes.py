@@ -20,6 +20,11 @@ class VoteEndpointTests(unittest.TestCase):
         self.sessao = VotingSession(["A", "B"], inicio,
                                     inicio + timedelta(minutes=10), "teste")
         app.state.sessoes[self.sessao.id] = self.sessao
+        app.state.metadados[self.sessao.id] = {
+            "titulo": "Teste",
+            "descricoes": {"A": "Opção A", "B": "Opção B"},
+            "atualizado_em": inicio,
+        }
         self.url = "/sessoes/teste/votos"
 
     def test_entradas_invalidas_e_sessao_inexistente(self):

@@ -69,6 +69,21 @@ class ApiRabbitMqIntegrationTests(unittest.TestCase):
         )
         self.addCleanup(self._stop_api)
         self._wait_for_api()
+        create_request = Request(
+            f"{self.base_url}/sessoes",
+            data=json.dumps({
+                "titulo": "Integração RabbitMQ",
+                "opcoes": [
+                    {"codigo": code, "descricao": f"Opção {code}"}
+                    for code in ("A", "B", "C")
+                ],
+                "duracao_minutos": 10,
+            }).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(create_request, timeout=5) as response:
+            self.session_id = json.loads(response.read())["id"]
 
     def _stop_api(self):
         if self.api.poll() is None:
@@ -94,7 +109,7 @@ class ApiRabbitMqIntegrationTests(unittest.TestCase):
 
     def _post_vote(self, voter, option):
         request = Request(
-            f"{self.base_url}/sessoes/entrega1/votos",
+            f"{self.base_url}/sessoes/{self.session_id}/votos",
             data=json.dumps({"eleitor_id": voter, "opcao": option}).encode(),
             headers={"Content-Type": "application/json"},
             method="POST",
@@ -149,7 +164,7 @@ class ApiRabbitMqIntegrationTests(unittest.TestCase):
                 all(earlier[option] <= later[option] for option in earlier)
             )
         self.assertEqual(scores[-1], final_score)
-        self.assertTrue(all(event["sessao_id"] == "entrega1" for event in events))
+        self.assertTrue(all(event["sessao_id"] == self.session_id for event in events))
         self.assertTrue(
             all(
                 datetime.fromisoformat(event["data_hora"]).utcoffset().total_seconds() == 0
@@ -164,8 +179,8 @@ class ApiRabbitMqIntegrationTests(unittest.TestCase):
         with ThreadPoolExecutor(max_workers=2) as executor:
             barrier = Barrier(2)
             futures = [
-                executor.submit(self._post_vote_after_barrier, barrier, "ana", "A"),
-                executor.submit(self._post_vote_after_barrier, barrier, "bia", "B"),
+                executor.submit(self._post_vote_after_barrier, barrier, "52998224725", "A"),
+                executor.submit(self._post_vote_after_barrier, barrier, "11144477735", "B"),
             ]
             responses = [future.result(timeout=8) for future in futures]
 
@@ -195,10 +210,10 @@ class ApiRabbitMqIntegrationTests(unittest.TestCase):
             barrier = Barrier(2)
             futures = [
                 executor.submit(
-                    self._post_vote_after_barrier, barrier, "mesmo-eleitor", "A"
+                    self._post_vote_after_barrier, barrier, "12345678909", "A"
                 ),
                 executor.submit(
-                    self._post_vote_after_barrier, barrier, "mesmo-eleitor", "B"
+                    self._post_vote_after_barrier, barrier, "12345678909", "B"
                 ),
             ]
             responses = [future.result(timeout=8) for future in futures]
@@ -217,7 +232,7 @@ class ApiRabbitMqIntegrationTests(unittest.TestCase):
         subscribers = [self._subscriber(), self._subscriber()]
         self.addCleanup(lambda: [connection.close() for connection, _, _ in subscribers])
 
-        status, response = self._post_vote("ana", "C")
+        status, response = self._post_vote("93541134780", "C")
         self.assertEqual(status, 201)
         self.assertEqual(response["placar"], {"A": 0, "B": 0, "C": 1})
 
@@ -236,24 +251,24 @@ class ApiRabbitMqIntegrationTests(unittest.TestCase):
         connection, channel, queue = self._subscriber()
         self.addCleanup(connection.close)
 
-        invalid_status, invalid = self._post_vote("bia", "Z")
+        invalid_status, invalid = self._post_vote("11144477735", "Z")
         self.assertEqual(invalid_status, 400)
         self.assertEqual(invalid["detail"]["codigo"], "opcao_invalida")
         self._assert_no_event(channel, queue)
 
-        accepted_status, accepted = self._post_vote("bia", "A")
+        accepted_status, accepted = self._post_vote("11144477735", "A")
         self.assertEqual(accepted_status, 201)
         self.assertEqual(accepted["placar"], {"A": 1, "B": 0, "C": 0})
         event = self._next_event(channel, queue)
         self.assertIsNotNone(event)
         self.assertEqual(event["placar"], accepted["placar"])
 
-        duplicate_status, duplicate = self._post_vote("bia", "B")
+        duplicate_status, duplicate = self._post_vote("11144477735", "B")
         self.assertEqual(duplicate_status, 409)
         self.assertEqual(duplicate["detail"]["codigo"], "voto_duplicado")
         self._assert_no_event(channel, queue)
 
-        next_status, next_vote = self._post_vote("carla", "B")
+        next_status, next_vote = self._post_vote("12345678909", "B")
         self.assertEqual(next_status, 201)
         self.assertEqual(next_vote["placar"], {"A": 1, "B": 1, "C": 0})
         event = self._next_event(channel, queue)
