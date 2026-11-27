@@ -22,36 +22,60 @@ python -m pip install -r backend/requirements.txt
 
 ### Frontend React
 
-O frontend está em `frontend/` e usa React, TypeScript e Vite. A aplicação oferece
-telas de administrador, votação e apuração. A integração com o backend está em
-implementação e é parcial: o envio da tela de votação usa `POST
-/api/sessoes/entrega1/votos`, encaminhado pelo proxy de desenvolvimento do Vite
-para `http://127.0.0.1:8000` por padrão. O destino pode ser substituído pela
-variável de ambiente `VITE_API_PROXY_TARGET` disponível ao processo do Vite.
-Isso corresponde à rota da API `/sessoes/entrega1/votos`. Inicie o backend e o
-RabbitMQ conforme as instruções abaixo para usar esse envio. A sessão é fixa
-(`entrega1`) e as opções aceitas são os códigos A, B e C; o formulário de
-administração não configura a sessão do backend.
+O frontend React/TypeScript consulta a sessão atual no backend por
+`GET /sessoes/atual`, cria uma sessão real por `POST /sessoes` e envia votos
+para o identificador retornado pelo servidor. Ao abrir, consulta o servidor
+imediatamente e repete a consulta a cada cinco segundos. Não há sessão
+automática: crie uma votação na tela de administração antes de votar.
+
+O corpo para criar a sessão é:
+
+```json
+{
+  "titulo": "Tema de teste",
+  "opcoes": [
+    {"codigo": "A", "descricao": "Primeira opção"},
+    {"codigo": "B", "descricao": "Segunda opção"},
+    {"codigo": "C", "descricao": "Terceira opção"}
+  ],
+  "duracao_minutos": 10
+}
+```
+
+O backend aceita exatamente uma opção para cada código A, B e C, descrições
+distintas e duração inteira de 1 a 43.200 minutos. Criar outra sessão substitui
+a sessão ativa e seu placar.
+
+O `eleitor_id` do voto deve ser um CPF escrito com 11 dígitos ASCII (`0`–`9`)
+ou no formato `XXX.XXX.XXX-XX`; a API valida os dígitos verificadores e
+normaliza ambos os formatos para os mesmos 11 dígitos antes de verificar voto
+duplicado na sessão. Isso valida apenas o formato e o checksum: não verifica
+que o CPF exista nem que pertença à pessoa que está votando. CPF é dado
+sensível; evite usar CPFs reais nesta demonstração. Os valores usados nos
+exemplos abaixo são CPFs sintéticos de teste matematicamente válidos; não os
+interprete como prova de identidade, existência ou titularidade.
 
 No modo de desenvolvimento, o proxy Vite é configurado pela variável
 `VITE_API_PROXY_TARGET` (padrão `http://127.0.0.1:8000`). O build servido em
-produção usa o Nginx do contêiner frontend: ele atende `/api/`, encaminha para
-`http://api:8000/` na rede Compose e remove o prefixo `/api`. O fallback SPA
-também permite abrir diretamente as rotas do frontend.
+produção usa o Nginx do contêiner frontend: ele encaminha `/api/` para
+`http://api:8000/` na rede Compose, removendo o prefixo `/api`; o fallback SPA
+permite abrir diretamente as rotas do frontend.
 
-A sessão demonstrativa da API expira cinco minutos após o startup da API, não
-cinco minutos após criar uma votação na interface. As telas de administrador e
-apuração continuam sendo simulações independentes, com estado local em
-`localStorage`; criar ou alterar uma votação nelas não muda o backend nem seus
-votos. A tela de apuração não consulta a API nem o RabbitMQ e não representa o
-placar real do backend.
+Administração, votação e apuração usam o servidor; o frontend não mantém
+sessões nem placares de mock em `localStorage`. A apuração exibe o snapshot
+consultado periodicamente, não é uma fonte persistente ou transacional.
 
-Uma falha ao publicar no RabbitMQ pode ocorrer depois de o backend registrar um
-voto. Nesse caso a API pode responder com um aviso de publicação, sem desfazer
-o voto. Se a resposta não confirmar o resultado, trate-o como desconhecido:
-não repita o envio supondo que o primeiro não foi registrado. A aplicação não
-tem autenticação nem persistência de backend; os dados locais da simulação
-podem ser apagados pelo navegador e não são compartilhados entre dispositivos.
+### Navegação e acesso
+
+`/` abre a votação; `/admin`
+abre a administração e `/investigation` abre a apuração por URL direta, sem
+menu de navegação. Após um voto confirmado, a interface segue para
+`/investigation`; votos rejeitados ou sem confirmação não são tratados
+como sucesso nem provocar esse redirecionamento.
+
+Não há autenticação. A ausência de um link para `/admin` não protege essa rota,
+e ocultar a tela administrativa não protege os endpoints da API. A API não
+implementa autorização de administrador nem autentica eleitores.
 
 Instale Node.js e npm, depois execute a partir da raiz:
 
@@ -87,13 +111,13 @@ npm run lint
 npm run typecheck
 ```
 
-Os dados das telas de administração e apuração são locais e demonstrativos.
-Somente o envio de voto da tela de votação usa a API; isso não conecta a
-apuração local ao backend nem torna o sistema adequado a uma eleição real.
-
-O diretório `references/google-ai-studio/` contém uma referência de aplicação
-separada. Para executá-la, consulte o README próprio; ela não é o frontend
-integrado ao backend deste repositório.
+O estado é volátil e não há autenticação. Reiniciar a API apaga a sessão e os
+votos; iniciar mais de um worker pode criar estados independentes por processo.
+Se a criação ou o voto terminar com erro de comunicação, o resultado pode ser
+desconhecido: consulte a sessão atual antes de repetir, pois a requisição pode
+ter sido processada. Se a publicação RabbitMQ falhar após um voto aceito, a API
+retorna `201` com `aviso`; o voto permanece registrado, mas não há garantia de
+que o evento de apuração tenha sido entregue.
 
 ### API FastAPI
 
@@ -127,7 +151,7 @@ Para encerrar e remover os contêineres:
 docker compose down
 ```
 
-O Compose inicia o RabbitMQ e, após o broker passar no health check, a API. No startup, a API abre uma conexão AMQP curta, declara o exchange `apuracao.votos` do tipo `fanout` e fecha essa conexão; ela não mantém uma conexão `BlockingConnection` ociosa. RabbitMQ foi escolhido para desacoplar quem publica a apuração dos clientes que a consomem: o exchange `fanout` distribui cada evento a todos os assinantes com filas vinculadas, sem a API precisar conhecer ou chamar cada cliente. O broker fica disponível em `localhost:5672`; a interface de gerenciamento fica em `http://localhost:15672` (usuário e senha padrão: `guest`).
+O Compose inicia o RabbitMQ e, após o broker passar no health check, a API. No startup, a API abre uma conexão AMQP curta, declara o exchange `apuracao.votos` do tipo `fanout` e fecha essa conexão; ela não mantém uma conexão `BlockingConnection` ociosa. A API inicia sem sessão; crie uma usando `POST /sessoes`. RabbitMQ desacopla a publicação de eventos dos clientes consumidores: o exchange `fanout` distribui cada evento aos assinantes com filas vinculadas. O broker fica disponível em `localhost:5672`; a interface de gerenciamento fica em `http://localhost:15672` (usuário e senha padrão: `guest`).
 
 Para verificar disponibilidade, inicialização da API e exchange declarado, execute:
 
@@ -151,21 +175,18 @@ Ao executar a API fora do Compose, configure `RABBITMQ_URL` para uma URL AMQP ac
 
 ### Cliente de votação no terminal
 
-Com a API em execução e as dependências instaladas, rode a partir da raiz do
-repositório:
+Com a API em execução, crie uma sessão por `POST /sessoes` e copie o campo `id`
+da resposta. O cliente CLI ainda tem `entrega1` como valor padrão legado, mas a
+API inicia sem sessão e não cria uma sessão com esse ID. Portanto, informe
+sempre o UUID retornado em `--sessao`; o cliente não consulta a sessão ativa
+automaticamente:
 
 ```sh
-cd backend && python -m src.votacao_client
+cd backend && python -m src.votacao_client --api-url http://localhost:8000 --sessao "<ID-retornado-pela-API>"
 ```
 
-Quando solicitado, informe o identificador do eleitor e a opção (por exemplo,
-`ana` e `A`). Cada execução envia um voto para a sessão `entrega1` em
-`http://localhost:8000` por padrão. A sessão demonstrativa fica aberta por cinco
-minutos após a inicialização da API. Para indicar outro endereço ou sessão:
-
-```sh
-cd backend && python -m src.votacao_client --api-url http://localhost:9000 --sessao entrega1
-```
+Quando solicitado, informe um CPF sintético de teste (por exemplo,
+`52998224725`) e a opção, como `A`. Não use um CPF real.
 
 O cliente exibe a confirmação ou o motivo da rejeição retornado pela API. A
 requisição tem tempo limite HTTP de cinco segundos por operação. Em caso de
@@ -173,30 +194,59 @@ falha de comunicação, o cliente informa que o registro ficou sem confirmação
 
 ### Registro de votos REST
 
-A API reutiliza a classe `VotingSession` de `backend/src/voting.py`. Ao iniciar, cria a
-sessão demonstrativa **entrega1**, com opções A, B e C e duração de 300 segundos.
-O estado está em `app.state.sessoes`, apenas em memória. Reiniciar a API zera os
-votos e reinicia o prazo. Execute com um único worker: múltiplos processos teriam
-sessões independentes. Após cada voto válido, a API publica o placar atualizado
-na exchange `apuracao.votos` do RabbitMQ.
+A API reutiliza a classe `VotingSession` de `backend/src/voting.py`. Ela inicia
+sem sessão. Crie/substitua a sessão ativa por `POST /sessoes`; o prazo começa
+quando a solicitação de criação é processada. Estado e votos ficam em
+`app.state.sessoes` apenas em memória: reiniciar a API apaga tudo. Execute com
+um único worker, pois múltiplos processos mantêm sessões independentes. Após
+cada voto válido, a API tenta publicar o placar na exchange `apuracao.votos`.
 
-Cada sessão mantém os campos `id` (identificador da sessão), `opcoes` (opções
-disponíveis), `placar` (contagem por opção), `eleitores` (identificadores que já
-votaram), `inicio` e `fim` (instantes UTC que delimitam o prazo). `inicio` é
-inclusivo e `fim` é exclusivo. Nesta API, a sessão demonstrativa usa o
-identificador `entrega1`, opções A/B/C e janela de 300 segundos.
+Envie `POST /sessoes` com título, exatamente três opções (uma para cada código
+A/B/C) e duração inteira em minutos entre 1 e 43.200. Título e descrições devem
+ser texto válido sem espaços externos; descrições precisam ser distintas.
+Campos adicionais são rejeitados. A criação retorna **201** e substitui a
+sessão ativa, incluindo seu placar anterior. Exemplo:
+
+```sh
+curl --request POST --url http://localhost:8000/sessoes \
+  --header 'Content-Type: application/json' \
+  --data '{"titulo":"Tema de teste","opcoes":[{"codigo":"A","descricao":"Primeira opção"},{"codigo":"B","descricao":"Segunda opção"},{"codigo":"C","descricao":"Terceira opção"}],"duracao_minutos":10}'
+```
+
+O corpo de resposta contém `id` (UUID gerado), `titulo`, `opcoes` com
+`codigo`, `descricao` e `votos`, além de `inicio`, `fim`, `estado`,
+`atualizado_em` e `hora_servidor`. `GET /sessoes/atual` retorna esse snapshot
+atualizado; antes da primeira criação responde **404**. A API usa esse endpoint
+para leitura, e o frontend consulta-o imediatamente e depois a cada cinco
+segundos.
+
+Copie o UUID do campo `id` da resposta para os comandos abaixo. Por exemplo,
+defina `SESSION_ID` no shell com o valor efetivamente retornado:
+
+```sh
+SESSION_ID="<id retornado pelo POST /sessoes>"
+```
+
+Se a consulta falhar, o frontend informa a falha; quando tinha um snapshot
+anterior, ele pode estar desatualizado e o envio de voto fica bloqueado até a
+reconexão. Erros de validação no corpo de criação retornam **422**.
+
+Cada sessão mantém placar e eleitores em memória. O intervalo ativo inclui
+`inicio` e exclui `fim`; após a duração configurada, o snapshot indica
+`encerrada` e os votos são recusados.
 
 Envie `POST /sessoes/{sessao_id}/votos`, com corpo JSON:
 
 ```json
-{"eleitor_id":"ana","opcao":"A"}
+{"eleitor_id":"52998224725","opcao":"A"}
 ```
 
-Os dois campos são strings obrigatórias de 1 a 100 caracteres, sem caracteres de
-controle nem espaços nas extremidades. Campos adicionais são rejeitados. As opções
-são comparadas exatamente como configuradas na sessão, inclusive maiúsculas.
+`eleitor_id` aceita CPF válido com 11 dígitos ASCII ou no formato
+`XXX.XXX.XXX-XX`; `opcao` é string obrigatória de 1 a 100 caracteres. Campos
+adicionais são rejeitados, e as opções são comparadas exatamente como
+configuradas na sessão, inclusive maiúsculas.
 Para conferir a rejeição de uma opção inválida, envie, por exemplo,
-`{"eleitor_id":"carla","opcao":"Z"}`: a API responde **400** com o código
+`{"eleitor_id":"52998224725","opcao":"Z"}`: a API responde **400** com o código
 `opcao_invalida`, não registra o voto e não publica evento.
 
 Após validar o formato e localizar a sessão, a ordem é **opção válida → prazo →
@@ -215,10 +265,10 @@ do placar. As consultas da sessão também são protegidas pela mesma trava.
 | 409 | `voto_duplicado` |
 | 422 | Corpo JSON ou formato dos campos inválido, descrito em `detail` |
 
-Exemplo de resposta 201:
+Exemplo de resposta 201 (o ID é gerado a cada criação):
 
 ```json
-{"mensagem":"Voto registrado com sucesso.","sessao_id":"entrega1","placar":{"A":1,"B":0,"C":0}}
+{"mensagem":"Voto registrado com sucesso.","sessao_id":"<id-da-sessao>","placar":{"A":1,"B":0,"C":0}}
 ```
 
 Os erros de negócio usam este formato (exemplo de resposta 409):
@@ -227,8 +277,8 @@ Os erros de negócio usam este formato (exemplo de resposta 409):
 {"detail":{"codigo":"voto_duplicado","mensagem":"Este eleitor já votou nesta sessão."}}
 ```
 
-Com a API e o broker iniciados pelos comandos acima, inicie primeiro um cliente
-de apuração em cada um de dois terminais separados:
+Depois de criar uma sessão e guardar o `id` retornado, inicie um cliente de
+apuração em cada um de dois terminais separados:
 
 ```sh
 cd backend && python -m src.services.apuracao_client
@@ -238,23 +288,21 @@ Depois envie votos de dois eleitores distintos em outro terminal, usando `curl`
 em um shell POSIX:
 
 ```sh
-curl --request POST --url http://localhost:8000/sessoes/entrega1/votos --header 'Content-Type: application/json' --data-raw '{"eleitor_id":"ana","opcao":"A"}'
-curl --request POST --url http://localhost:8000/sessoes/entrega1/votos --header 'Content-Type: application/json' --data-raw '{"eleitor_id":"bruno","opcao":"B"}'
+curl --request POST --url "http://localhost:8000/sessoes/$SESSION_ID/votos" --header 'Content-Type: application/json' --data-raw '{"eleitor_id":"52998224725","opcao":"A"}'
+curl --request POST --url "http://localhost:8000/sessoes/$SESSION_ID/votos" --header 'Content-Type: application/json' --data-raw '{"eleitor_id":"11144477735","opcao":"B"}'
 ```
 
 Cada chamada normal retorna **201 Created** e o placar atualizado. Repita uma
 chamada com o mesmo eleitor para observar o erro 409. A documentação interativa
-está em `http://localhost:8000/docs`. Para começar de novo no Compose, execute
-`docker compose restart api`.
+está em `http://localhost:8000/docs`. Para recomeçar sem reiniciar os serviços,
+crie outra sessão com `POST /sessoes`; isso substitui a sessão ativa e zera o
+placar.
 
 #### Roteiro reproduzível: válido, duplicado e fora do prazo
 
-Reinicie a API para começar uma sessão limpa. O prazo de cinco minutos começa
-quando a API inicia (não quando chega o primeiro voto):
-
-```sh
-docker compose restart api
-```
+Crie uma sessão nova (isso substitui a sessão ativa) com duração de um minuto,
+usando `POST /sessoes` conforme o exemplo acima. O prazo começa no momento da
+criação e o `id` retornado deve ser usado nos pedidos de voto.
 
 Em um terminal separado, inicie pelo menos dois clientes de apuração, antes de
 enviar votos:
@@ -263,27 +311,26 @@ enviar votos:
 cd backend && python -m src.services.apuracao_client
 ```
 
-Em outro terminal, execute as chamadas abaixo logo após o restart. A primeira
-deve retornar **201**, com placar `A: 1`; a segunda, com o mesmo eleitor, deve
-retornar **409** e `voto_duplicado`. Ela não altera o placar nem publica uma
-atualização:
+Em outro terminal, use o `SESSION_ID` definido com o ID recebido. A primeira
+chamada deve retornar **201**; a segunda, com o mesmo CPF em outro formato,
+deve retornar
+**409** e `voto_duplicado`, sem alterar o placar nem publicar atualização:
 
 ```sh
-curl -i --request POST --url http://localhost:8000/sessoes/entrega1/votos --header 'Content-Type: application/json' --data-raw '{"eleitor_id":"roteiro-ana","opcao":"A"}'
-curl -i --request POST --url http://localhost:8000/sessoes/entrega1/votos --header 'Content-Type: application/json' --data-raw '{"eleitor_id":"roteiro-ana","opcao":"B"}'
+curl -i --request POST --url "http://localhost:8000/sessoes/$SESSION_ID/votos" --header 'Content-Type: application/json' --data-raw '{"eleitor_id":"52998224725","opcao":"A"}'
+curl -i --request POST --url "http://localhost:8000/sessoes/$SESSION_ID/votos" --header 'Content-Type: application/json' --data-raw '{"eleitor_id":"529.982.247-25","opcao":"B"}'
 ```
 
-Para verificar o prazo sem alterar a aplicação, aguarde os 300 segundos desde
-que a API reiniciou e envie um voto de outro eleitor. A resposta deve ser
-**403** com `fora_do_prazo`:
+Após o minuto configurado na criação, envie um voto de outro eleitor para o
+mesmo ID. A resposta deve ser **403** com `fora_do_prazo`:
 
 ```sh
-sleep 300
-curl -i --request POST --url http://localhost:8000/sessoes/entrega1/votos --header 'Content-Type: application/json' --data-raw '{"eleitor_id":"roteiro-bia","opcao":"B"}'
+sleep 60
+curl -i --request POST --url "http://localhost:8000/sessoes/$SESSION_ID/votos" --header 'Content-Type: application/json' --data-raw '{"eleitor_id":"11144477735","opcao":"B"}'
 ```
 
-Reiniciar a API inicia uma sessão nova; se os 300 segundos já tiverem passado
-antes da primeira chamada, reinicie-a novamente e repita o roteiro.
+Reiniciar a API apaga a sessão e os votos; crie outra sessão usando
+`POST /sessoes` para recomeçar.
 
 Os logs operacionais da API são emitidos no console em nível `INFO` ou
 `WARNING`. Consulte-os no terminal em que Uvicorn está rodando ou, no Compose,
@@ -294,8 +341,8 @@ docker compose logs -f api
 ```
 
 Votos aceitos aparecem, por exemplo, como
-`INFO src.controllers.api operacao=voto resultado=aceito sessao_id="entrega1" eleitor_id="roteiro-ana"`.
-Rejeições incluem `resultado=rejeitado` e o campo `motivo`, por exemplo
+`INFO src.controllers.api operacao=voto resultado=aceito sessao_id="<id-da-sessao>"`.
+Os logs operacionais não incluem CPF. Rejeições incluem `resultado=rejeitado` e o campo `motivo`, por exemplo
 `motivo="voto_duplicado"` ou `motivo="fora_do_prazo"`. Cada cliente de apuração
 exibe os placares recebidos no próprio terminal e registra
 `operacao=rabbitmq_recebimento resultado=sucesso` nos logs.
@@ -314,13 +361,18 @@ evento publicado é JSON com `sessao_id`, `placar` e `data_hora` UTC,
 por exemplo:
 
 ```json
-{"sessao_id":"entrega1","placar":{"A":1,"B":0,"C":0},"data_hora":"2026-11-17T12:00:00+00:00"}
+{"sessao_id":"<id-da-sessao>","placar":{"A":1,"B":0,"C":0},"data_hora":"2026-11-17T12:00:00+00:00"}
 ```
 
 O voto é registrado em memória antes da tentativa de publicação. Se a publicação
 falhar, a API ainda retorna **201**, pois o voto já foi registrado; a resposta
 inclui `aviso` informando que a atualização não pôde ser publicada. Esta POC não
 tem autenticação nem persistência: reiniciar a API apaga a sessão e os votos.
+CPFs validados ficam na memória do processo como identificadores de eleitores
+da sessão e são usados para bloquear votos duplicados. A API não verifica a
+titularidade dos CPFs; embora remova valores de CPF das respostas de erro e
+dos logs operacionais, eles continuam sendo dados sensíveis enviados ao
+servidor.
 Também não há retry automático nem confirmação/garantia de entrega pelo broker;
 uma falha pode deixar o voto registrado sem evento correspondente, e o cliente
 não recebe histórico para recuperar atualizações perdidas.
@@ -348,18 +400,16 @@ Estrutura resumida do repositório:
 │   ├── Dockerfile
 │   └── requirements.txt
 ├── frontend/             # React, build estático e Nginx com proxy para a API
-├── references/
-│   └── google-ai-studio/ # Aplicação de referência separada
 ├── docker-compose.yml
 └── README.md
 ```
 
-Somente o envio de voto da tela de votação integra parcialmente com a API. A
-administração e a apuração do frontend permanecem simulações independentes.
+As telas de administração, votação e apuração consultam e alteram a sessão
+ativa do backend. Não há mock nem cópia local persistida da votação.
 
 | Arquivo | Responsabilidade |
 | --- | --- |
-| `backend/src/controllers/api.py` | Health check, sessão demonstrativa, rota REST de votos e publicação da apuração. |
+| `backend/src/controllers/api.py` | Health check, criação e snapshot da sessão ativa, rota REST de votos e publicação da apuração. |
 | `backend/src/voting.py` | Sessão em memória e registro sequencial de votos protegido por trava. |
 | `backend/src/services/broker.py` | Conexão AMQP usando `RABBITMQ_URL`, declaração de `apuracao.votos` (`fanout`) e publicação de atualizações. |
 | `backend/src/services/apuracao_client.py` | Cliente que assina a exchange e exibe os eventos de apuração. |
@@ -380,6 +430,8 @@ distribui eventos às filas temporárias dos clientes conectados; eventos não s
 armazenados para consumidores que iniciem depois.
 
 ## Testes
+
+O backend contém 22 testes automatizados.
 
 Com as dependências instaladas, os testes do cliente de votação podem rodar com
 o transporte HTTP simulado, sem iniciar a API ou RabbitMQ:
