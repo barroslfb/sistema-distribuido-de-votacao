@@ -7,24 +7,100 @@ A implementação legada de votação por **TCP** e **UDP** também está dispon
 ## Requisitos
 
 - Python 3.10 ou superior.
-- A implementação legada usa apenas a biblioteca padrão. A API requer as dependências de `requirements.txt`.
+- A implementação legada usa apenas a biblioteca padrão. A API requer as dependências de `backend/requirements.txt`.
 - Docker e Docker Compose para executar a API em contêineres.
-- Um terminal para o servidor e pelo menos um terminal para cada cliente. Execute os comandos a partir da raiz do repositório.
+- Node.js e npm para instalar, executar e validar o frontend React.
+- Um terminal para o servidor e pelo menos um terminal para cada cliente.
 
 Para instalar as dependências locais da API e dos testes, execute antes de iniciar o Uvicorn ou a suíte:
 
 ```sh
-python -m pip install -r requirements.txt
+python -m pip install -r backend/requirements.txt
 ```
 
 ## Como executar
 
-### API FastAPI
+### Frontend React
 
-A API está em `src/controllers/api.py`. FastAPI foi escolhido para expor endpoints HTTP de forma simples e oferecer validação e documentação automática da API. Após instalar as dependências, inicie-a localmente com:
+O frontend está em `frontend/` e usa React, TypeScript e Vite. A aplicação oferece
+telas de administrador, votação e apuração. A integração com o backend está em
+implementação e é parcial: o envio da tela de votação usa `POST
+/api/sessoes/entrega1/votos`, encaminhado pelo proxy de desenvolvimento do Vite
+para `http://127.0.0.1:8000` por padrão. O destino pode ser substituído pela
+variável de ambiente `VITE_API_PROXY_TARGET` disponível ao processo do Vite.
+Isso corresponde à rota da API `/sessoes/entrega1/votos`. Inicie o backend e o
+RabbitMQ conforme as instruções abaixo para usar esse envio. A sessão é fixa
+(`entrega1`) e as opções aceitas são os códigos A, B e C; o formulário de
+administração não configura a sessão do backend.
+
+No modo de desenvolvimento, o proxy Vite é configurado pela variável
+`VITE_API_PROXY_TARGET` (padrão `http://127.0.0.1:8000`). O build servido em
+produção usa o Nginx do contêiner frontend: ele atende `/api/`, encaminha para
+`http://api:8000/` na rede Compose e remove o prefixo `/api`. O fallback SPA
+também permite abrir diretamente as rotas do frontend.
+
+A sessão demonstrativa da API expira cinco minutos após o startup da API, não
+cinco minutos após criar uma votação na interface. As telas de administrador e
+apuração continuam sendo simulações independentes, com estado local em
+`localStorage`; criar ou alterar uma votação nelas não muda o backend nem seus
+votos. A tela de apuração não consulta a API nem o RabbitMQ e não representa o
+placar real do backend.
+
+Uma falha ao publicar no RabbitMQ pode ocorrer depois de o backend registrar um
+voto. Nesse caso a API pode responder com um aviso de publicação, sem desfazer
+o voto. Se a resposta não confirmar o resultado, trate-o como desconhecido:
+não repita o envio supondo que o primeiro não foi registrado. A aplicação não
+tem autenticação nem persistência de backend; os dados locais da simulação
+podem ser apagados pelo navegador e não são compartilhados entre dispositivos.
+
+Instale Node.js e npm, depois execute a partir da raiz:
 
 ```sh
-uvicorn src.controllers.api:app --host 0.0.0.0 --port 8000
+cd frontend
+npm install
+npm run dev
+```
+
+Para executar o frontend em contêiner com build estático e Nginx:
+
+```sh
+# Inicia backend, RabbitMQ e frontend
+docker compose up --build -d
+
+# Se backend e RabbitMQ já estiverem rodando, sobe apenas o frontend
+# sem reiniciar os serviços existentes
+docker compose up --build -d --no-deps frontend
+```
+
+Abra `http://localhost:8080`. A porta 8080 do host deve estar livre. O proxy
+Nginx do contêiner encaminha as chamadas `/api/` à API do Compose e remove o
+prefixo; não depende do proxy de desenvolvimento do Vite. Para parar apenas o
+frontend, use `docker compose stop frontend`. Evite reiniciar a API se quiser
+preservar a sessão e os votos mantidos em memória.
+
+O Vite informa no terminal o endereço local da aplicação. Os comandos de
+verificação também devem ser executados dentro de `frontend/`:
+
+```sh
+npm run build
+npm run lint
+npm run typecheck
+```
+
+Os dados das telas de administração e apuração são locais e demonstrativos.
+Somente o envio de voto da tela de votação usa a API; isso não conecta a
+apuração local ao backend nem torna o sistema adequado a uma eleição real.
+
+O diretório `references/google-ai-studio/` contém uma referência de aplicação
+separada. Para executá-la, consulte o README próprio; ela não é o frontend
+integrado ao backend deste repositório.
+
+### API FastAPI
+
+A API está em `backend/src/controllers/api.py`. FastAPI foi escolhido para expor endpoints HTTP de forma simples e oferecer validação e documentação automática da API. Após instalar as dependências, inicie-a localmente com:
+
+```sh
+cd backend && uvicorn src.controllers.api:app --host 0.0.0.0 --port 8000
 ```
 
 O health check `GET /health` responde na porta **8000**. Verifique-o com:
@@ -79,7 +155,7 @@ Com a API em execução e as dependências instaladas, rode a partir da raiz do
 repositório:
 
 ```sh
-python -m src.votacao_client
+cd backend && python -m src.votacao_client
 ```
 
 Quando solicitado, informe o identificador do eleitor e a opção (por exemplo,
@@ -88,7 +164,7 @@ Quando solicitado, informe o identificador do eleitor e a opção (por exemplo,
 minutos após a inicialização da API. Para indicar outro endereço ou sessão:
 
 ```sh
-python -m src.votacao_client --api-url http://localhost:9000 --sessao entrega1
+cd backend && python -m src.votacao_client --api-url http://localhost:9000 --sessao entrega1
 ```
 
 O cliente exibe a confirmação ou o motivo da rejeição retornado pela API. A
@@ -97,7 +173,7 @@ falha de comunicação, o cliente informa que o registro ficou sem confirmação
 
 ### Registro de votos REST
 
-A API reutiliza a classe `VotingSession` de `src/voting.py`. Ao iniciar, cria a
+A API reutiliza a classe `VotingSession` de `backend/src/voting.py`. Ao iniciar, cria a
 sessão demonstrativa **entrega1**, com opções A, B e C e duração de 300 segundos.
 O estado está em `app.state.sessoes`, apenas em memória. Reiniciar a API zera os
 votos e reinicia o prazo. Execute com um único worker: múltiplos processos teriam
@@ -155,7 +231,7 @@ Com a API e o broker iniciados pelos comandos acima, inicie primeiro um cliente
 de apuração em cada um de dois terminais separados:
 
 ```sh
-python -m src.services.apuracao_client
+cd backend && python -m src.services.apuracao_client
 ```
 
 Depois envie votos de dois eleitores distintos em outro terminal, usando `curl`
@@ -184,7 +260,7 @@ Em um terminal separado, inicie pelo menos dois clientes de apuração, antes de
 enviar votos:
 
 ```sh
-python -m src.services.apuracao_client
+cd backend && python -m src.services.apuracao_client
 ```
 
 Em outro terminal, execute as chamadas abaixo logo após o restart. A primeira
@@ -249,11 +325,11 @@ Também não há retry automático nem confirmação/garantia de entrega pelo br
 uma falha pode deixar o voto registrado sem evento correspondente, e o cliente
 não recebe histórico para recuperar atualizações perdidas.
 
-Os testes em `tests/test_api_votes.py` exercitam o contrato HTTP com a exchange
+Os testes em `backend/tests/test_api_votes.py` exercitam o contrato HTTP com a exchange
 declarada e a publicação simuladas; não precisam de RabbitMQ. As regras e os
-limites do prazo também são cobertos em `tests/test_voting_session_votes.py`.
+limites do prazo também são cobertos em `backend/tests/test_voting_session_votes.py`.
 Os testes de concorrência e publicação real estão em
-`tests/test_api_rabbitmq_integration.py`, que inicia um processo real da API e
+`backend/tests/test_api_rabbitmq_integration.py`, que inicia um processo real da API e
 usa RabbitMQ acessível.
 
 ## Arquitetura e protocolo atuais
@@ -262,27 +338,35 @@ Estrutura resumida do repositório:
 
 ```text
 .
-├── src/
-│   ├── controllers/     # API FastAPI
-│   ├── services/        # Integração RabbitMQ e cliente de apuração
-│   ├── votacao_client.py # Cliente de votação HTTP no terminal
-│   └── voting.py        # Regras da sessão REST
-├── tests/               # Testes da votação, API e RabbitMQ
-├── Dockerfile
+├── backend/
+│   ├── src/
+│   │   ├── controllers/     # API FastAPI
+│   │   ├── services/        # Integração RabbitMQ e cliente de apuração
+│   │   ├── votacao_client.py # Cliente de votação HTTP no terminal
+│   │   └── voting.py        # Regras da sessão REST
+│   ├── tests/            # Testes da votação, API e RabbitMQ
+│   ├── Dockerfile
+│   └── requirements.txt
+├── frontend/             # React, build estático e Nginx com proxy para a API
+├── references/
+│   └── google-ai-studio/ # Aplicação de referência separada
 ├── docker-compose.yml
-└── requirements.txt
+└── README.md
 ```
+
+Somente o envio de voto da tela de votação integra parcialmente com a API. A
+administração e a apuração do frontend permanecem simulações independentes.
 
 | Arquivo | Responsabilidade |
 | --- | --- |
-| `src/controllers/api.py` | Health check, sessão demonstrativa, rota REST de votos e publicação da apuração. |
-| `src/voting.py` | Sessão em memória e registro sequencial de votos protegido por trava. |
-| `src/services/broker.py` | Conexão AMQP usando `RABBITMQ_URL`, declaração de `apuracao.votos` (`fanout`) e publicação de atualizações. |
-| `src/services/apuracao_client.py` | Cliente que assina a exchange e exibe os eventos de apuração. |
-| `src/votacao_client.py` | Cliente de terminal que envia votos à API REST. |
-| `Dockerfile` / `docker-compose.yml` | Imagem e execução da API e RabbitMQ, com health check do broker e inicialização ordenada. |
-| `requirements.txt` | Dependências da API e do cliente RabbitMQ. |
-| `tests/` | Testes automatizados da votação, API e integração RabbitMQ. |
+| `backend/src/controllers/api.py` | Health check, sessão demonstrativa, rota REST de votos e publicação da apuração. |
+| `backend/src/voting.py` | Sessão em memória e registro sequencial de votos protegido por trava. |
+| `backend/src/services/broker.py` | Conexão AMQP usando `RABBITMQ_URL`, declaração de `apuracao.votos` (`fanout`) e publicação de atualizações. |
+| `backend/src/services/apuracao_client.py` | Cliente que assina a exchange e exibe os eventos de apuração. |
+| `backend/src/votacao_client.py` | Cliente de terminal que envia votos à API REST. |
+| `backend/Dockerfile` / `docker-compose.yml` | Imagem e execução da API e RabbitMQ, com health check do broker e inicialização ordenada. |
+| `backend/requirements.txt` | Dependências da API e do cliente RabbitMQ. |
+| `backend/tests/` | Testes automatizados da votação, API e integração RabbitMQ. |
 
 Esta documentação cobre a API REST e a integração RabbitMQ, além da
 implementação TCP/UDP preservada na branch `main-tcp-udp-implementation`
@@ -301,16 +385,16 @@ Com as dependências instaladas, os testes do cliente de votação podem rodar c
 o transporte HTTP simulado, sem iniciar a API ou RabbitMQ:
 
 ```sh
-python -m unittest discover -s tests -p test_votacao_client.py -v
+(cd backend && python -m unittest discover -s tests -p test_votacao_client.py -v)
 ```
 
 Para executar a suíte completa, incluindo a integração ponta a ponta, instale
 as dependências e inicie RabbitMQ antes de rodar a partir da raiz:
 
 ```sh
-python -m pip install -r requirements.txt
+python -m pip install -r backend/requirements.txt
 docker compose up --build -d
-python -m unittest discover -s tests -v
+(cd backend && python -m unittest discover -s tests -v)
 ```
 
 `test_api_votes.py` usa mocks para a declaração da exchange e a publicação; já
@@ -328,7 +412,7 @@ Como alternativa sem instalar Python ou dependências no host, com o Compose e o
 RabbitMQ ativos, execute a suíte na imagem da API:
 
 ```sh
-docker compose run --rm --no-deps -v "$PWD/tests:/app/tests:ro" api python -m unittest discover -s tests -v
+docker compose run --rm --no-deps -v "$PWD/backend/tests:/app/tests:ro" api python -m unittest discover -s tests -v
 ```
 
 ## Implementação TCP/UDP (Implementação Legada)
