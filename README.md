@@ -222,9 +222,30 @@ oferece garantias de entrega ou ordem.
 
 ## Limitações
 
-Esta é uma demonstração acadêmica, não um sistema para eleições reais. Não há
-autenticação nem persistência; reiniciar a API apaga a sessão e os votos. Use
-um único worker, pois processos diferentes manteriam estados em memória
-independentes. Se o RabbitMQ falhar após o registro de um voto, o voto permanece
-aceito, mas o evento de apuração pode não ser entregue; não há histórico nem
-garantia de entrega.
+### Sessão e armazenamento
+
+- A API mantém a sessão ativa e os votos somente na memória do processo. Ao
+  reiniciar a API, esses dados são perdidos.
+- Há uma única sessão ativa. Criar outra substitui a anterior e seu placar.
+- A execução deve usar um único worker. Com vários processos, cada um teria uma
+  cópia independente da sessão e dos votos.
+
+### Acesso e identificação
+
+- A API não autentica usuários nem restringe a criação de sessões a um
+  administrador. As rotas não exigem login.
+- O CPF é validado pelo formato e pelos dígitos verificadores; isso não confirma
+  identidade ou titularidade. O identificador é mantido em memória para impedir
+  votos repetidos na sessão.
+
+### Atualizações da apuração
+
+- O registro do voto e a publicação no RabbitMQ são operações separadas. Se a
+  publicação falhar depois do registro, o voto continua aceito e a resposta
+  informa que a atualização não foi publicada.
+- A exchange `fanout` distribui eventos aos consumidores conectados, mas não
+  mantém um histórico para quem estiver desconectado. Ao conectar ou
+  reconectar, o painel recebe o snapshot atual da API; não há replay dos eventos
+  perdidos.
+- Não há garantia de entrega ou mecanismo de repetição persistente para eventos
+  RabbitMQ.
