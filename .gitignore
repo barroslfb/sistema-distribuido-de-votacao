@@ -3,3 +3,15 @@ __pycache__/
 .pytest_cache/
 .venv/
 venv/
+
+# Dependências e artefatos gerados
+node_modules/
+dist/
+coverage/
+*.log
+.playwright-mcp/
+
+# Configuração local; exemplos permanecem versionáveis
+.env
+.env.*
+!.env.example

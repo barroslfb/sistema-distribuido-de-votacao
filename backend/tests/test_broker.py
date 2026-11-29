@@ -4,7 +4,7 @@ from unittest.mock import patch
 from src.services.broker import declare_voting_exchange
 
 
-class RabbitMQConnectionTests(unittest.TestCase):
+class TestesConexaoRabbitMQ(unittest.TestCase):
     @patch(
         "src.services.broker.pika.BlockingConnection",
         side_effect=OSError("amqp://user:secret@broker:5672/votes"),
