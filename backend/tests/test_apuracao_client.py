@@ -5,7 +5,7 @@ from unittest.mock import Mock, patch
 from src.services import apuracao_client
 
 
-class ApuracaoClientTests(unittest.TestCase):
+class TestesClienteApuracao(unittest.TestCase):
     @patch("src.services.apuracao_client.pika.BlockingConnection")
     def test_exibe_placar_e_registra_recebimento(self, conectar):
         conexao = conectar.return_value

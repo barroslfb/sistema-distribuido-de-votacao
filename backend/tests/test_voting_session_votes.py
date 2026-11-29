@@ -2,17 +2,17 @@
 import unittest
 from datetime import datetime, timedelta, timezone
 
-from src.voting import VotingSession, VotoRejeitado
+from src.voting import SessaoVotacao, VotoRejeitado
 
 CPF_ANA = "52998224725"
 CPF_BIA = "11144477735"
 
 
-class VotingSessionVoteTests(unittest.TestCase):
+class TestesVotosSessao(unittest.TestCase):
     def setUp(self):
         self.inicio = datetime(2026, 1, 1, tzinfo=timezone.utc)
         self.fim = self.inicio + timedelta(minutes=5)
-        self.sessao = VotingSession(["A", "B"], self.inicio, self.fim, "teste")
+        self.sessao = SessaoVotacao(["A", "B"], self.inicio, self.fim, "teste")
 
     def test_registro_atualiza_placar_e_eleitores(self):
         self.assertEqual(self.sessao.registrar_voto(CPF_ANA, "A", self.inicio), {"A": 1, "B": 0})

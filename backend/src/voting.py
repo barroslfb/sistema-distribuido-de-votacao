@@ -12,7 +12,7 @@ class VotoRejeitado(ValueError):
         self.codigo = codigo
 
 
-class VotingSession:
+class SessaoVotacao:
     # Representa uma sessão de votação e mantém seus dados em memória.
 
     def __init__(self, opcoes, inicio, fim, identificador=None):

@@ -41,7 +41,13 @@ export function parseSession(value: unknown, receivedAt = Date.now()): Session |
 export async function getSession(): Promise<SessionResult> {
   try {
     const response = await fetch('/api/sessoes/atual', { cache: 'no-store', signal: AbortSignal.timeout(10000) });
-    if (response.status === 404) return { kind: 'ok', session: null };
+    if (response.status === 404) {
+      const body = await response.json().catch(() => null) as unknown;
+      if (isRecord(body) && isRecord(body.detail) && body.detail.codigo === 'sessao_inexistente') {
+        return { kind: 'ok', session: null };
+      }
+      return { kind: 'error', message: 'Não foi possível consultar a votação no servidor.' };
+    }
     if (!response.ok) return { kind: 'error', message: 'Não foi possível consultar a votação no servidor.' };
     const session = parseSession(await response.json());
     return session ? { kind: 'ok', session } : { kind: 'error', message: 'O servidor retornou dados de sessão inválidos.' };

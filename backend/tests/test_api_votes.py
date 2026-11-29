@@ -9,18 +9,18 @@ from fastapi.testclient import TestClient
 
 from src.controllers.api import app
 from src.services.broker import PublicacaoFalhou
-from src.voting import VotingSession
+from src.voting import SessaoVotacao
 
 CPF_ANA = "52998224725"
 
-class VoteEndpointTests(unittest.TestCase):
+class TestesRotasVoto(unittest.TestCase):
     def setUp(self):
         stack = ExitStack()
         self.addCleanup(stack.close)
         stack.enter_context(patch("src.controllers.api.declare_voting_exchange"))
         self.client = stack.enter_context(TestClient(app))
         inicio = datetime.now(timezone.utc) - timedelta(minutes=1)
-        self.sessao = VotingSession(["A", "B"], inicio,
+        self.sessao = SessaoVotacao(["A", "B"], inicio,
                                     inicio + timedelta(minutes=10), "teste")
         app.state.sessoes[self.sessao.id] = self.sessao
         app.state.metadados[self.sessao.id] = {

@@ -21,7 +21,7 @@ SESSION_BODY = {
 CPF = "52998224725"
 
 
-class SessionEndpointTests(unittest.TestCase):
+class TestesRotasSessao(unittest.TestCase):
     def setUp(self):
         self.declare = patch("src.controllers.api.declare_voting_exchange")
         self.declare.start()
@@ -29,6 +29,11 @@ class SessionEndpointTests(unittest.TestCase):
         self.client_context = TestClient(app)
         self.client = self.client_context.__enter__()
         self.addCleanup(self.client_context.__exit__, None, None, None)
+        self.addCleanup(self._stop_consumer)
+
+    def _stop_consumer(self):
+        from src.services.broker import stop_scoreboard_consumer
+        stop_scoreboard_consumer()
 
     def create(self, **overrides):
         body = {**SESSION_BODY, **overrides}
@@ -52,6 +57,17 @@ class SessionEndpointTests(unittest.TestCase):
         current = self.client.get("/sessoes/atual").json()
         self.assertEqual(current["id"], data["id"])
         self.assertEqual(current["opcoes"], data["opcoes"])
+
+    def test_sse_stream_starts_with_current_snapshot(self):
+        session = self.create().json()
+        with self.client.stream("GET", "/sessoes/atual/eventos") as response:
+            self.assertEqual(response.status_code, 200)
+            self.assertIn("text/event-stream", response.headers["content-type"])
+            lines = iter(response.iter_lines())
+            self.assertEqual(next(lines), "event: snapshot")
+            data = next(lines)
+            self.assertIn(session["id"], data)
+            self.assertIn('"votos": 0', data)
 
     def test_invalid_session_payloads_are_rejected(self):
         invalid = [
@@ -120,8 +136,8 @@ class SessionEndpointTests(unittest.TestCase):
         session = self.create().json()
         entered_vote = Event()
         continue_vote = Event()
-        from src.voting import VotingSession
-        original_register = VotingSession.registrar_voto
+        from src.voting import SessaoVotacao
+        original_register = SessaoVotacao.registrar_voto
 
         def paused_register(instance, voter, option):
             entered_vote.set()
@@ -137,7 +153,7 @@ class SessionEndpointTests(unittest.TestCase):
         def replace():
             return self.create(titulo="Depois do voto")
 
-        with patch.object(VotingSession, "registrar_voto", paused_register), \
+        with patch.object(SessaoVotacao, "registrar_voto", paused_register), \
                 patch("src.controllers.api.publish_scoreboard_update"):
             with ThreadPoolExecutor(max_workers=2) as pool:
                 voting = pool.submit(vote)

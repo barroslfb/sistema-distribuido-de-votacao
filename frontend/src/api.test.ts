@@ -20,7 +20,7 @@ test('interpreta snapshot do servidor e rejeita dados inválidos', () => {
 });
 
 test('consulta sessão atual, ausência e falha de rede', async () => {
-  let restore = mockFetch(async () => new Response(null, { status: 404 }));
+  let restore = mockFetch(async () => new Response(JSON.stringify({ detail: { codigo: 'sessao_inexistente' } }), { status: 404 }));
   try { assert.deepEqual(await getSession(), { kind: 'ok', session: null }); } finally { restore(); }
   restore = mockFetch(async () => new Response(JSON.stringify(snapshot), { status: 200 }));
   try { const result = await getSession(); assert.equal(result.kind, 'ok'); if (result.kind === 'ok') assert.equal(result.session?.id, 'nova/1'); } finally { restore(); }

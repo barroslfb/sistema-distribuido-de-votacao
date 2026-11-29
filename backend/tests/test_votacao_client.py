@@ -10,7 +10,7 @@ from src import votacao_client
 
 CPF = "52998224725"
 
-class VotacaoClientTests(unittest.TestCase):
+class TestesClienteVotacao(unittest.TestCase):
     def executar_cliente(self, responder, argv=(), entrada=(CPF, "A")):
         stdout, stderr = io.StringIO(), io.StringIO()
         with (

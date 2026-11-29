@@ -24,7 +24,7 @@ STARTUP_TIMEOUT = 20
 EVENT_TIMEOUT = 3
 
 
-class ApiRabbitMqIntegrationTests(unittest.TestCase):
+class TestesIntegracaoApiRabbitMQ(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.rabbitmq_url = os.getenv(
@@ -246,6 +246,52 @@ class ApiRabbitMqIntegrationTests(unittest.TestCase):
         self.assertEqual(events[0]["placar"], response["placar"])
         for _, channel, queue in subscribers:
             self._assert_no_event(channel, queue)
+
+    def test_backend_sse_receives_current_snapshot_and_valid_vote_updates(self):
+        from http.client import HTTPConnection
+
+        def connect_panel():
+            connection = HTTPConnection(
+                "127.0.0.1", int(self.base_url.rsplit(":", 1)[1]), timeout=5
+            )
+            connection.request("GET", "/sessoes/atual/eventos")
+            response = connection.getresponse()
+            self.assertEqual(response.status, 200)
+            self.assertIn("text/event-stream", response.getheader("Content-Type"))
+            self.assertEqual(response.readline().decode(), "event: snapshot\n")
+            initial_data = json.loads(
+                response.readline().decode().removeprefix("data: ").strip()
+            )
+            self.assertEqual(initial_data["id"], self.session_id)
+            response.readline()
+            self.addCleanup(connection.close)
+            return response
+
+        panels = [connect_panel(), connect_panel()]
+
+        status, accepted = self._post_vote("93541134780", "C")
+        self.assertEqual(status, 201)
+        for response in panels:
+            self.assertEqual(response.readline().decode(), "event: placar\n")
+            event = json.loads(
+                response.readline().decode().removeprefix("data: ").strip()
+            )
+            self.assertEqual(event["sessao_id"], self.session_id)
+            self.assertEqual(event["placar"], accepted["placar"])
+
+        reconnect = HTTPConnection(
+            "127.0.0.1", int(self.base_url.rsplit(":", 1)[1]), timeout=5
+        )
+        self.addCleanup(reconnect.close)
+        reconnect.request("GET", "/sessoes/atual/eventos")
+        resumed = reconnect.getresponse()
+        self.assertEqual(resumed.status, 200)
+        self.assertEqual(resumed.readline().decode(), "event: snapshot\n")
+        snapshot = json.loads(
+            resumed.readline().decode().removeprefix("data: ").strip()
+        )
+        self.assertEqual(snapshot["id"], self.session_id)
+        self.assertEqual([item["votos"] for item in snapshot["opcoes"]], [0, 0, 1])
 
     def test_rejected_votes_do_not_change_score_or_publish(self):
         connection, channel, queue = self._subscriber()

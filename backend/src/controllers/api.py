@@ -1,21 +1,28 @@
 import logging
 import re
 import uuid
+import json
+import queue
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from threading import Lock
+from asyncio import to_thread
 from typing import Literal
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exception_handlers import http_exception_handler, request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr, field_validator, model_validator
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from ..log_operacional import configurar_logs, registrar
-from ..services.broker import PublicacaoFalhou, declare_voting_exchange, publish_scoreboard_update
-from ..voting import VotingSession, VotoRejeitado
+from ..services.broker import (
+    PublicacaoFalhou, declare_voting_exchange, publish_scoreboard_update,
+    start_scoreboard_consumer, stop_scoreboard_consumer, subscribe_scoreboard,
+    unsubscribe_scoreboard,
+)
+from ..voting import SessaoVotacao, VotoRejeitado
 
 logger = logging.getLogger(__name__)
 _publicacao_lock = Lock()
@@ -32,7 +39,9 @@ async def lifespan(app: FastAPI):
     declare_voting_exchange()
     app.state.sessoes = {}
     app.state.metadados = {}
+    start_scoreboard_consumer()
     yield
+    stop_scoreboard_consumer()
 
 
 app = FastAPI(lifespan=lifespan)
@@ -43,7 +52,7 @@ def health():
     return {"status": "ok"}
 
 
-class OpcaoRequest(BaseModel):
+class RequisicaoOpcao(BaseModel):
     model_config = ConfigDict(extra="forbid")
     codigo: Literal["A", "B", "C"]
     descricao: StrictStr = Field(min_length=1, max_length=500)
@@ -56,10 +65,10 @@ class OpcaoRequest(BaseModel):
         return value
 
 
-class SessaoRequest(BaseModel):
+class RequisicaoSessao(BaseModel):
     model_config = ConfigDict(extra="forbid")
     titulo: StrictStr = Field(min_length=1, max_length=200)
-    opcoes: list[OpcaoRequest]
+    opcoes: list[RequisicaoOpcao]
     duracao_minutos: StrictInt = Field(gt=0, le=MAX_DURACAO_MINUTOS)
 
     @field_validator("titulo")
@@ -79,7 +88,7 @@ class SessaoRequest(BaseModel):
         return self
 
 
-class VotoRequest(BaseModel):
+class RequisicaoVoto(BaseModel):
     model_config = ConfigDict(extra="forbid")
     eleitor_id: StrictStr = Field(min_length=11, max_length=14)
     opcao: StrictStr = Field(min_length=1, max_length=100)
@@ -97,7 +106,7 @@ class VotoRequest(BaseModel):
         return valor
 
 
-class VotoResponse(BaseModel):
+class RespostaVoto(BaseModel):
     mensagem: str
     sessao_id: str
     placar: dict[str, int]
@@ -150,11 +159,11 @@ def _snapshot(session, metadata, now=None):
 
 
 @app.post("/sessoes", status_code=201)
-def criar_sessao(request: SessaoRequest):
+def criar_sessao(request: RequisicaoSessao):
     inicio = datetime.now(timezone.utc)
     fim = inicio + timedelta(minutes=request.duracao_minutos)
     session_id = str(uuid.uuid4())
-    session = VotingSession([opcao.codigo for opcao in request.opcoes], inicio, fim, session_id)
+    session = SessaoVotacao([opcao.codigo for opcao in request.opcoes], inicio, fim, session_id)
     metadata = {
         "titulo": request.titulo,
         "descricoes": {opcao.codigo: opcao.descricao for opcao in request.opcoes},
@@ -178,13 +187,51 @@ def obter_sessao_atual():
         return _snapshot(session, app.state.metadados[session_id])
 
 
-@app.post("/sessoes/{sessao_id}/votos", status_code=201, response_model=VotoResponse,
+@app.get("/sessoes/atual/eventos")
+async def eventos_sessao_atual(request: Request):
+    async def stream():
+        subscriber = subscribe_scoreboard()
+        try:
+            with _session_lock:
+                if app.state.sessoes:
+                    session_id, session = next(iter(app.state.sessoes.items()))
+                    initial = _snapshot(session, app.state.metadados[session_id])
+                else:
+                    initial = None
+            yield f"event: snapshot\ndata: {json.dumps(initial, ensure_ascii=False)}\n\n"
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    event = await to_thread(subscriber.get, True, 15)
+                    logger.info("sse_evento_recebido sessao_id=%s", event.get("sessao_id"))
+                    with _session_lock:
+                        current_id = next(iter(app.state.sessoes), None)
+                    if event.get("sessao_id") == current_id:
+                        yield f"event: placar\ndata: {json.dumps(event, ensure_ascii=False)}\n\n"
+                except queue.Empty:
+                    yield ": keep-alive\n\n"
+        finally:
+            unsubscribe_scoreboard(subscriber)
+
+    return StreamingResponse(
+        stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@app.post("/sessoes/{sessao_id}/votos", status_code=201, response_model=RespostaVoto,
           response_model_exclude_none=True,
           responses={400: {"description": "Opção inválida"},
                      403: {"description": "Fora do prazo"},
                      404: {"description": "Sessão inexistente"},
                      409: {"description": "Voto duplicado"}})
-def registrar_voto(sessao_id: str, voto: VotoRequest):
+def registrar_voto(sessao_id: str, voto: RequisicaoVoto):
     with _session_lock:
         session = app.state.sessoes.get(sessao_id)
         if session is None:
@@ -208,7 +255,7 @@ def registrar_voto(sessao_id: str, voto: VotoRequest):
                     "sessao_id": session.id, "placar": scoreboard}
         try:
             with _publicacao_lock:
-                publish_scoreboard_update(session.id, session.obter_placar())
+                publish_scoreboard_update(session.id, scoreboard)
         except PublicacaoFalhou:
             response["aviso"] = ("Voto registrado, mas a atualização da apuração "
                                  "não pôde ser publicada.")

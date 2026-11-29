@@ -14,8 +14,8 @@ export function Timer({ remaining, closed, compact = false }: { remaining: numbe
 export function LinkButton({ children, onClick, secondary = false }: { children: ReactNode; onClick: () => void; secondary?: boolean }) {
   return <button type="button" className={`text-link ${secondary ? 'secondary' : ''}`} onClick={onClick}>{children}<ArrowRight size={14} aria-hidden="true" /></button>;
 }
-export function SessionHeading({ session, closed, remaining, live = false }: { session: Session; closed: boolean; remaining: number; live?: boolean }) {
-  return <div className="session-heading"><div><p className={`status ${closed ? 'closed' : ''}`}>Situação: {closed ? 'Encerrada' : 'Em andamento'}</p><h2>{session.title}</h2></div>{live ? <span className={`live ${closed ? 'closed' : ''}`}>{closed ? 'Resultado final' : '●  Atualização periódica'}</span> : <Timer remaining={remaining} closed={closed} compact />}</div>;
+export function SessionHeading({ session, closed, remaining, live = false, connected = true }: { session: Session; closed: boolean; remaining: number; live?: boolean; connected?: boolean }) {
+  return <div className="session-heading"><div><p className={`status ${closed ? 'closed' : ''}`}>Situação: {closed ? 'Encerrada' : 'Em andamento'}</p><h2>{session.title}</h2></div>{live ? <span className={`live ${closed ? 'closed' : ''}`}>{closed ? 'Resultado final' : connected ? '●  Ao vivo' : 'Conexão interrompida'}</span> : <Timer remaining={remaining} closed={closed} compact />}</div>;
 }
 export function Header() {
   return <header className="top"><div className="red-line" /><div className="header-inner"><div className="brand"><img src="/assets/image_2c118cdb.png" alt="" /><span><b>CIn</b><i>|</i><strong>UFPE</strong></span></div></div></header>;
